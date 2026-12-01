@@ -4403,6 +4403,18 @@ function exportLedgerText(key) {
 
   const d = leaveLedger(key);
 
+  // 本月结转方式 & 应发：放在开头让整份文本自解释（避免把「已折现」误读成「还有一笔钱没结」）
+  const _mo = DB.months[key] || {};
+  const _cm = _mo.carryOutManual || {};
+  const _modeName = _mo.carryMode === 'all' ? '全部结转（含双休/节假日）'
+    : _mo.carryMode === 'none' ? '全部折现'
+    : _mo.carryMode === 'manual' ? `自定义上限（工作日 ${hf(_cm.work || 0)}h / 双休日 ${hf(_cm.rest || 0)}h / 节假日 ${hf(_cm.holi || 0)}h）`
+    : isSealed(key) ? '待调休（未决定，月末已自动结转下月）' : '待调休（未决定，暂不折现、不结转）';
+  const _mks = (typeof daySettleStat === 'function') ? daySettleStat(key) : null;
+  L.push(`本月结转方式：${_modeName}${_mks && _mks.any ? `；另有逐日标记（优先于整月策略）：折现 ${_mks.cashN} 天 · ${hf(_mks.cashH)}h，结转 ${_mks.carryN} 天 · ${hf(_mks.carryH)}h` : ''}`);
+  L.push(`本月应发：加班费 ¥${fx(c.otPay)}${(c.mealPay || 0) > 0.001 ? ` + 餐补 ¥${fx(c.mealPay)} = ¥${fx(c.otPay + c.mealPay)}` : ''}`);
+  L.push('');
+
   // ---- 段1：上月结转加班 ↔ 本月换休 ----
   L.push(`${prevM}月结转加班 → ${m}月换休`);
   const carryPairs = [];
@@ -4430,6 +4442,8 @@ function exportLedgerText(key) {
     curPairs.forEach(pr => {
       L.push(`${m}月${pr.src.d}日 加班 ${hf(pr.take)}h → ${m}月${pr.lvD}日 换休 ${hf(pr.take)}h${pr.manual ? '（手动指定）' : ''}`);
     });
+  } else if (!d.leaves.length) {
+    L.push('（本月无换休记录）');
   } else {
     L.push(`（${m}月换休均来自${prevM}月结转，无${m}月加班配对）`);
   }
@@ -4447,89 +4461,72 @@ function exportLedgerText(key) {
   L.push('');
 
   const order = ORDER;
-  // ---- 段3 & 段4：统一以 leaveLedger(curPool) 为唯一真相源 ----
-  // curPool 每项最终状态：h = 被核销消耗(h-left-carried) + 结转(carried) + 算费(left)
-  // 已决策月（all/none/manual/逐日 settle）的结转在 compute 的 c.carryOut，需回填进 curPool.carried，
-  // 使所有月份口径一致：段三 = ∑carried、段四 = ∑left，与段一/二的核销消耗天然闭环。
+  // ---- 段3 & 段4：以 compute 的决策口径为真相源 ----
+  // carryDays / cashDays 记录「每天剩余工时的真实去向 + 来源」，比 curPool.left 更可靠：
+  //   ① curPool.left 只是「物理剩余」；待调休（未决定）月它并不折现，直接当加班费会虚报金额；
+  //   ② 旧版用「较晚日优先」把 c.carryOut 摊回 curPool，与 compute 的「按日升序逐个结转」不一致，
+  //      导致段三列出的结转日期与策略实际分配相反（自定义上限月尤其明显），且首次回填时
+  //      e.carried 为 undefined → NaN，使整段结转明细丢失、被误标成「全部为历史结转余额」。
   const cp = d.curPool || [];
   const R = c.rates;
-  // 回填决策结转：先扣掉封板待调休月已物理结转的部分，余量按 FIFO 较晚日优先从 left 移到 carried
-  const back = { work: +c.carryOut.work || 0, rest: +c.carryOut.rest || 0, holi: +c.carryOut.holi || 0 };
-  cp.forEach(e => { if (e.carried > 0.001) back[e.t] = +Math.max(0, back[e.t] - e.carried).toFixed(2); });
-  order.forEach(t => {
-    let need = back[t];
-    if (need <= 0.001) return;
-    cp.filter(e => e.t === t).sort((a, b) => b.d - a.d).forEach(e => {
-      if (need <= 0.001 || e.left <= 0.001) return;
-      const take = +Math.min(need, e.left).toFixed(2);
-      e.left = +(e.left - take).toFixed(2);
-      e.carried = +(e.carried + take).toFixed(2);
-      need = +(need - take).toFixed(2);
-    });
-  });
-  // 段3：本月加班 → 下月结转（逐日归属，全部来自 curPool.carried）
+  // 段3：本月加班 → 下月结转（逐日，标来源）
   L.push(`${m}月加班 → ${nextM}月结转`);
-  let carryTotal = 0;
+  const KIND_CARRY = { decision: '按本月策略', cap: '上限内结转', manual: '手动结转', auto: '待调休·月末自动结转' };
   const carryByDay = {};
-  cp.forEach(e => {
-    if (e.carried > 0.001) {
-      carryByDay[e.d] = carryByDay[e.d] || { work: 0, rest: 0, holi: 0 };
-      carryByDay[e.d][e.t] = +(carryByDay[e.d][e.t] + e.carried).toFixed(2);
-    }
+  Object.keys(c.carryDays || {}).forEach(k0 => {
+    const x = c.carryDays[k0], v = +(x.h || 0);
+    if (v <= 0.001) return;
+    carryByDay[+k0] = { h: v, t: x.t, kind: x.kind };
   });
-  const carryDays = Object.keys(carryByDay).map(Number).sort((a, b) => a - b);
-  if (carryDays.length) {
-    carryDays.forEach(d0 => {
-      order.forEach(t => {
-        const v = carryByDay[d0][t];
-        if (v > 0.001) {
-          L.push(`${m}月${d0}日（${tname(t)}）${hf(v)}h → 结转${nextM}月`);
-          carryTotal = +(carryTotal + v).toFixed(2);
-        }
-      });
-    });
-    const carryOther = +(c.carryOutPhysTotal - carryTotal).toFixed(2);
-    if (carryOther > 0.001) {
-      L.push(`（含历史结转余额 ${hf(carryOther)}h，无对应日期）`);
-      carryTotal = +(carryTotal + carryOther).toFixed(2);
-    }
-    L.push(`${m}月结转${nextM}月合计：${hf(carryTotal)}h`);
-  } else if (c.carryOutPhysTotal > 0.001) {
-    L.push(`（结转 ${hf(c.carryOutPhysTotal)}h，全部为历史结转余额）`);
+  // 待调休封板月的结转由 applyPhysCarry 写进 curPool.carried，carryDays 里没有该天，需补齐明细
+  cp.forEach(e => {
+    if (e.carried > 0.001 && !carryByDay[e.d]) carryByDay[e.d] = { h: +e.carried.toFixed(2), t: e.t, kind: 'auto' };
+  });
+  let carryTotal = 0;
+  Object.keys(carryByDay).map(Number).sort((a, b) => a - b).forEach(d0 => {
+    const x = carryByDay[d0];
+    carryTotal = +(carryTotal + x.h).toFixed(2);
+    L.push(`${m}月${d0}日（${tname(x.t)}）${hf(x.h)}h → 结转${nextM}月（${KIND_CARRY[x.kind] || '策略结转'}）`);
+  });
+  const carryOther = +(c.carryOutPhysTotal - carryTotal).toFixed(2);
+  if (carryOther > 0.001) {
+    L.push(`（另有 ${hf(carryOther)}h 来自历史结转余额，无对应日期）`);
     carryTotal = c.carryOutPhysTotal;
-  } else {
-    L.push(`（${m}月结转${nextM}月：${hf(c.carryOutPhysTotal)}h）`);
   }
+  if (carryTotal > 0.001) L.push(`${m}月结转${nextM}月合计：${hf(carryTotal)}h`);
+  else L.push(`（${m}月无结转，结转${nextM}月：0h）`);
   L.push('');
-  // 段4：本月加班未结转算加班费（= curPool 各项 left 之和，逐日归属；含已到期自动折现）
-  L.push(`${m}月加班未结转算加班费`);
-  let cashTotal = 0, cashMoney = 0;
+  // 段4：本月加班 → 折现（真正计入加班费的时长，以 compute 的 cashDays 为准）
+  L.push(`${m}月加班 → 折现（计入加班费）`);
+  const KIND_CASH = { manual: '手动折现', decision: '按本月策略', overflow: '超上限折现', expired: '超期自动折现' };
   const cashByDay = {};
-  cp.forEach(e => {
-    if (e.left > 0.001) {
-      cashByDay[e.d] = cashByDay[e.d] || { work: 0, rest: 0, holi: 0 };
-      cashByDay[e.d][e.t] = +(cashByDay[e.d][e.t] + e.left).toFixed(2);
-    }
+  Object.keys(c.cashDays || {}).forEach(k0 => {
+    const x = c.cashDays[k0], v = +(x.h || 0);
+    if (v <= 0.001) return;
+    cashByDay[+k0] = { h: v, t: x.t, kind: x.kind, money: +(x.money || v * (R[x.t] || 0)).toFixed(2) };
   });
-  const cashDays = Object.keys(cashByDay).map(Number).sort((a, b) => a - b);
-  if (cashDays.length) {
-    cashDays.forEach(d0 => {
-      order.forEach(t => {
-        const v = cashByDay[d0][t];
-        if (v > 0.001) {
-          cashTotal = +(cashTotal + v).toFixed(2);
-          cashMoney = +(cashMoney + v * R[t]).toFixed(2);
-          const exTag = (cp.find(x => x.d === d0 && x.t === t && x.expired)) ? '（已到期自动折现）' : '';
-          L.push(`${m}月${d0}日（${tname(t)}）${hf(v)}h → 算加班费 ¥${fx(v * R[t])}${exTag}`);
-        }
-      });
-    });
-    L.push(`合计：${hf(cashTotal)}h · ¥${fx(cashMoney)}`);
-  } else if (c.cashTotal > 0.001) {
-    L.push(`（折现 ${hf(c.cashTotal)}h，全部为历史结转余额）`);
-    cashTotal = c.cashTotal;
-  } else {
-    L.push(`（${m}月未结转算加班费：${hf(c.cashTotal)}h）`);
+  let cashTotal = 0, cashMoney = 0;
+  Object.keys(cashByDay).map(Number).sort((a, b) => a - b).forEach(d0 => {
+    const x = cashByDay[d0];
+    cashTotal = +(cashTotal + x.h).toFixed(2);
+    cashMoney = +(cashMoney + x.money).toFixed(2);
+    L.push(`${m}月${d0}日（${tname(x.t)}）${hf(x.h)}h → 算加班费 ¥${fx(x.money)}（${KIND_CASH[x.kind] || '折现'}）`);
+  });
+  // 无法归属到本月加班日的折现（上月结转余额 / 结转池到期）：时长与金额都取残差，保证与合计严格相等
+  const cashOtherH = +(c.cashTotal - cashTotal).toFixed(2);
+  if (cashOtherH > 0.001) {
+    const otherMoney = +(c.otPay - cashMoney).toFixed(2);
+    L.push(`（上月结转余额 / 结转池到期折现 ${hf(cashOtherH)}h → ¥${fx(otherMoney)}）`);
+    cashTotal = c.cashTotal; cashMoney = c.otPay;
+  }
+  if (cashTotal > 0.001) L.push(`合计：${hf(cashTotal)}h · ¥${fx(cashMoney)}`);
+  else L.push(`（${m}月无折现，加班费 ¥0.00）`);
+  // 未折现的剩余：明确写成「保留」，避免被读成「还有一笔钱没结」
+  // 未决定的剩余 = 加班总额 − 已核销 − 已结转（物理口径，含月末自动结转）− 已折现
+  // 不用 curPool.left 求和：逐日标记「折现」的天根本不进 curPool，会被算漏
+  const pendingH = +Math.max(0, c.gainTotal - (d.usedCur || 0) - c.carryOutPhysTotal - c.cashTotal).toFixed(2);
+  if (pendingH > 0.001) {
+    L.push(`（另有 ${hf(pendingH)}h 未折现：${isSealed(key) ? '已按待调休自动结转下月' : '本月为待调休，保留在加班池可继续换休，月末自动结转'}）`);
   }
   L.push('');
 
@@ -4538,7 +4535,8 @@ function exportLedgerText(key) {
   L.push(`${m}月新增加班：${hf(c.gainTotal)}h`);
   L.push(`${m}月换休：${hf(c.leaveTotal)}h（其中核销${prevM}月结转 ${hf(d.usedCarry)}h、核销${m}月加班 ${hf(d.usedCur)}h）`);
   L.push(`结转${nextM}月：${hf(carryTotal)}h`);
-  L.push(`未结转算加班费：${hf(cashTotal)}h · ¥${fx(cashMoney)}`);
+  L.push(`折现算加班费：${hf(cashTotal)}h · ¥${fx(cashMoney)}`);
+  if (pendingH > 0.001) L.push(`待调休保留（未折现）：${hf(pendingH)}h`);
   L.push(`餐补：${hf(c.mealCount)} 次 · ¥${fx(c.mealPay)}`);
   if (d.warnings && d.warnings.length) L.push('⚠️ ' + d.warnings.join('；'));
 
