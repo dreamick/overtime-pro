@@ -4472,7 +4472,28 @@ function exportLedgerText(key) {
   if (carryTotal > 0.001) L.push(`${m}月结转${nextM}月合计：${hf(carryTotal)}h`);
   else L.push(`（结转${nextM}月：0h）`);
   L.push('');
-  // 段4：本月加班 → 折现（真正计入加班费的时长，以 compute 的 cashDays 为准）
+  // 段4：加班费明细（超期上月结转在前，本月折现在后）
+  // 真正计入加班费的时长，以 compute 的 cashDays 为准
+  // 上月结转池里超期自动转加班费的工时：本月没有对应加班日，compute 按类型汇总补入加班费，
+  // 旧版只在残差里并成一行，看不到是哪几笔。这里按「原产生日」逐笔展开，金额用当月生效费率（与 compute 同口径）。
+  // 用户要求：超期（更早月份）排在本月之前，标题统一为「X月加班（超期）→ 加班费」。
+  const expCarryList = (d.carryPool || []).filter(e => e.expired && e.left > 0.001);
+  let expCarryH = 0, expCarryMoney = 0;
+  if (expCarryList.length) {
+    expCarryList.sort((a, b) => (a.y - b.y) || (a.m - b.m) || (a.d - b.d));
+    // 按原产生月分组，每组标题「X月加班（超期）→ 加班费」；日期不写年份；周末另标
+    let lastYM = '';
+    expCarryList.forEach(e => {
+      const ym = e.y + '-' + e.m;
+      if (ym !== lastYM) { L.push(`${e.m}月加班（超期） → 加班费`); lastYM = ym; }
+      const v = +e.left.toFixed(2), money = +(v * (R[e.t] || 0)).toFixed(2);
+      expCarryH = +(expCarryH + v).toFixed(2);
+      expCarryMoney = +(expCarryMoney + money).toFixed(2);
+      L.push(`${e.m}月${e.d}日 ${hf(v)}h → 算加班费${e.t === 'work' ? '' : '（周末）'}`);
+    });
+    L.push(`小计：${hf(expCarryH)}h · ¥${fx(expCarryMoney)}`);
+  }
+  // 本月加班 → 加班费
   L.push(`${m}月加班 → 加班费`);
   const cashByDay = {};
   Object.keys(c.cashDays || {}).forEach(k0 => {
@@ -4487,24 +4508,6 @@ function exportLedgerText(key) {
     cashMoney = +(cashMoney + x.money).toFixed(2);
     L.push(`${m}月${d0}日 ${hf(x.h)}h → 算加班费${x.t === 'work' ? '' : '（周末）'}`);
   });
-  // 上月结转池里超期自动转加班费的工时：本月没有对应加班日，compute 按类型汇总补入加班费，
-  // 旧版只在残差里并成一行，看不到是哪几笔。这里按「原产生日」逐笔展开，金额用当月生效费率（与 compute 同口径）。
-  const expCarryList = (d.carryPool || []).filter(e => e.expired && e.left > 0.001);
-  let expCarryH = 0, expCarryMoney = 0;
-  if (expCarryList.length) {
-    expCarryList.sort((a, b) => (a.y - b.y) || (a.m - b.m) || (a.d - b.d));
-    // 按原产生月分组，每组标题「X月加班费（超期）」；日期不写年份；周末另标
-    let lastYM = '';
-    expCarryList.forEach(e => {
-      const ym = e.y + '-' + e.m;
-      if (ym !== lastYM) { L.push(`${e.m}月加班费（超期）`); lastYM = ym; }
-      const v = +e.left.toFixed(2), money = +(v * (R[e.t] || 0)).toFixed(2);
-      expCarryH = +(expCarryH + v).toFixed(2);
-      expCarryMoney = +(expCarryMoney + money).toFixed(2);
-      L.push(`${e.m}月${e.d}日 ${hf(v)}h → 算加班费${e.t === 'work' ? '' : '（周末）'}`);
-    });
-    L.push(`小计：${hf(expCarryH)}h · ¥${fx(expCarryMoney)}`);
-  }
   // 剩余残差 = 上月结转余额折现（扣除已逐笔展开的超期部分），取残差保证与合计严格相等
   const cashOtherH = +(c.cashTotal - cashTotal - expCarryH).toFixed(2);
   if (cashOtherH > 0.001) {
