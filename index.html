@@ -1361,7 +1361,9 @@ function isSealed(k) {
   return t > e;
 }
 /* 把「物理结转给下月」的时长从本月可换休额度中扣除（防同一笔工时被换休两次）。
-   归属顺序与 leaveLedger 的 prevRemain 一致：类型序 工作日→双休日→节假日，同类型内日期降序。 */
+   归属顺序：类型序 工作日→双休日→节假日，同类型内日期降序。
+   注意：降序是刻意的——换休消耗是「早的先吃」（leaveLedger 的 prevRemain / curPool 均为升序），
+   而结转是把"最后才会被消耗的"那批划给下月，故方向相反；改成升序会让历史月的 carried 归属跳变。 */
 function applyPhysCarry(pool, phys) {
   const tO = TYPE_ORD;
   const left = { work: phys.work || 0, rest: phys.rest || 0, holi: phys.holi || 0 };
@@ -2303,9 +2305,10 @@ function leaveLedger(key, preC) {
       pLeft[e.d] = +(pLeft[e.d] - u).toFixed(2); need -= u;
     });
   }
-  // 结转归属：取上月剩余，按日期降序（FIFO 下剩余的是较晚加班）
+  // 结转归属：取上月剩余，按「类型序 + 日期升序」排列 —— 与本月池口径一致（早产生的先被换休消耗）。
+  // 此处顺序即 carryPool 的 FIFO 消耗顺序：升序可让更早、更易过期的结转先被用掉，避免"晚的先吃、早的留到过期"。
   let prevRemain = prevOT.filter(e => pLeft[e.d] > 0.001).map(e => ({ d: e.d, h: pLeft[e.d], t: e.t, reason: e.reason }));
-  prevRemain.sort((a, b) => tOrd[a.t] - tOrd[b.t] || b.d - a.d);
+  prevRemain.sort((a, b) => tOrd[a.t] - tOrd[b.t] || a.d - b.d);
   let cap = c.carryInTotal;
   const carryPool = prevRemain.map(e => {
     if (cap <= 0.001) return null;
