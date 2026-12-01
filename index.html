@@ -4380,10 +4380,11 @@ function buildAbnormalNote(key) {
     const r = days[d] || {};
     if (!r) return;
     const date = `${y}-${pad2(m)}-${pad2(d)}`;
+    if (+r.leaveH > 0) rows.push(`${date} 换休 ${hf(+r.leaveH)}h 事由：${r.leaveReason || '—'}`);
     if (+r.annual > 0) rows.push(`${date} 年假 ${r.annual} 天 事由：${r.leaveReason || '—'}`);
     if (+r.outing > 0) rows.push(`${date} 外出 事由：${r.leaveReason || '—'}`);
   });
-  if (!rows.length) rows.push('本月无未正常打卡记录（年假 / 外出）');
+  if (!rows.length) rows.push('本月无未正常打卡记录（换休 / 年假 / 外出）');
   return rows;
 }
 
