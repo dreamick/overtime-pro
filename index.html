@@ -740,6 +740,7 @@ table.dt th.left, table.dt td.left{text-align:left}
 .llg-tag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11px;background:#eef2fb;color:#3b557e}
 .llg-tag.man{background:#e8f7ee;color:#1a9d50}
 .llg-warn{color:#c0393d;background:#fef2f2;border-radius:6px;padding:2px 8px;font-size:11.5px;display:inline-block}
+.llg-cashd{color:#7c3aed;background:#f3eeff;border-radius:6px;padding:2px 8px;font-size:11.5px;display:inline-block;font-weight:600}
 .llg-cash{color:#c2410c;background:#ffefe3;border-radius:6px;padding:2px 8px;font-size:11.5px;display:inline-block}
 .llg-pool-hd{margin:12px 0 5px;font-size:12.5px;font-weight:600;color:var(--tx-2)}
 .llg-pl{display:grid;grid-template-columns:84px 56px 52px minmax(0,1fr) auto;align-items:center;gap:10px;font-size:12px;padding:5px 0;border-bottom:1px dashed var(--line-2)}
@@ -1520,6 +1521,9 @@ function compute(key, depth) {
   // 折现时长归属到具体加班日：d → { h, t, kind }，供「折现时长」KPI 点击后筛选明细
   //   kind: 'manual' 手动点折现 | 'expired' 超有效期自动折现 | 'decision' 整月策略折现 | 'overflow' 自定义上限外折现
   const cashDays = {};
+  // 结转下月的逐日归属（与 cashDays 对称）：d → { h, t, kind }
+  //   kind: 'manual' 逐日点结转 | 'decision' 整月策略结转 | 'cap' 自定义上限内结转
+  const carryDays = {};
   let carryBalCash = 0;   // 上月结转余额在本月折现的部分：本月无对应加班日承载，无法归属到具体日
   const carryBalCashByType = { work: 0, rest: 0, holi: 0 };   // 按类型分解，供加班费明细展示
   // 封板月「待调休（未折现、未到期）」天数自动结转的物理额，仅并入 carryOutPhys（KPI/继承用），
@@ -1547,12 +1551,15 @@ function compute(key, depth) {
     else { // manual：按类型上限结转，超出部分折现
       const cap = +cm[t] || 0, can = Math.max(0, cap - carryUsed[t]);
       const cr = Math.min(left, can);
-      if (cr > 0) { carryOut[t] = +(carryOut[t] + cr).toFixed(2); carryUsed[t] += cr; }
+      if (cr > 0) { carryOut[t] = +(carryOut[t] + cr).toFixed(2); carryUsed[t] += cr; carryDays[d] = { h: cr, t, kind: 'cap' }; }
       const cs = +(left - cr).toFixed(2);
       if (cs > 0) { const _dt = dateOf(key, d); cashByDay[t] = +(cashByDay[t] + cs).toFixed(2); cashMoneyByDay[t] = +(cashMoneyByDay[t] + cs * rateFor(t, _dt)).toFixed(2); cashDays[d] = { h: cs, t, kind: 'overflow', money: +(cs * rateFor(t, _dt)).toFixed(2) }; }
       continue;
     }
-    if (st === 'carry') carryOut[t] = +(carryOut[t] + left).toFixed(2);
+    if (st === 'carry') {
+      carryOut[t] = +(carryOut[t] + left).toFixed(2);
+      carryDays[d] = { h: left, t, kind: r.settle === 'carry' ? 'manual' : 'decision' };
+    }
     else if (st === 'cash') {
       const _dt = dateOf(key, d);
       cashByDay[t] = +(cashByDay[t] + left).toFixed(2);
@@ -1622,8 +1629,11 @@ function compute(key, depth) {
   order.forEach(t => {
     // 上月结转池到期自动折现的部分：按本月费率近似（跨月余额，无法精确归属到原产生日）
     const expCash = +(expiredCarryByType[t] || 0), expMoney = +(expCash * R[t]).toFixed(2);
+    // 上月结转余额折现（本月无对应加班日承载）：时长已并入 cashByDay，金额此前漏计 →
+    // 导致「加班费明细」里单列的「上月结转余额」行与合计对不上（折现时长含它、金额不含它）。
+    const balMoney = +(((carryBalCashByType[t] || 0)) * R[t]).toFixed(2);
     cash[t] = +((cashByDay[t] || 0) + expCash).toFixed(2);
-    amount[t] = +(cashMoneyByDay[t] + expMoney).toFixed(2);
+    amount[t] = +(cashMoneyByDay[t] + expMoney + balMoney).toFixed(2);
     otPay += amount[t];
   });
   return {
@@ -1640,6 +1650,7 @@ function compute(key, depth) {
     //   cashDays        可归属到本月具体加班日的折现；cashDayTotal 为其合计
     //   cashOther       无法归属到本月加班日的部分（上月结转余额折现 / 上月结转池到期折现）
     cashDays, cashDayTotal: +Object.values(cashDays).reduce((s, x) => s + (x.h || 0), 0).toFixed(2),
+    carryDays,
     cashOther: {
       carryBalance: carryBalCash,
       carryBalCashByType,
@@ -1751,19 +1762,58 @@ function openMonthSettle(key) {
         <div class="llg-pair">← ${l.pairs.length ? l.pairs.map(p => `${srcLbl(p.e)}${p.e.earlier ? '' : `（${typeName(p.e.t)}）`} 加班 ${hf(p.take)}h`).join(' ＋ ') : '（无可用来源）'}
           ${l.short > 0.001 ? `<span class="llg-warn">缺 ${hf(l.short)}h 有效期内无可用来源</span>` : ''}</div>
       </div>`).join('') : `<div class="muted" style="padding:16px;text-align:center">本月暂无换休记录（年假不参与核销，独立额度）</div>`;
-    const poolRow = e => {
+    /* 本月加班池每行「剩余时长」的真实去向：由 compute().cashDays 提供
+       kind：manual 逐日标记 · decision 整月策略 · expired 超期 · overflow 超自定义上限 */
+    const cashInfoOf = e => (c.cashDays && c.cashDays[e.d]) || null;
+    const carryInfoOf = e => (c.carryDays && c.carryDays[e.d]) || null;
+    const modeNone = mo.carryMode === 'none';
+    const poolRow = (e, isCur) => {
       const usedH = e.used.reduce((s, u) => s + u.take, 0);
       const carriedH = e.carried || 0;
       const leftH = e.left;
-      // 去向：换休核销 + 结转下月
+      /* 本月池：剩余已按整月策略 / 逐日标记 / 超上限折现（落袋，不可再换休）
+         上月结转池：整月「全部折现」时其余额同样落袋（compute 侧并入折现总额，无法逐日归属原产生日） */
+      let ci = null;
+      if (!e.expired && leftH > 0.001) {
+        if (isCur) ci = cashInfoOf(e);
+        else if (modeNone) ci = { h: leftH, kind: 'decision', money: +(leftH * ((c.rates && c.rates[e.t]) || 0)).toFixed(2) };
+      }
+      const cashH = ci ? +Math.min(leftH, ci.h || 0).toFixed(2) : 0;
+      const cashKind = ci ? ({ manual: '手动折现', overflow: '超上限折现', expired: '超期折现' }[ci.kind] || '') : '';
+      /* 结转方向：整月「全部/自定义结转」或逐日点结转时，剩余并不等于「仍可换休」，需显式标为结转下月 */
+      const cj = (isCur && !e.expired && leftH > cashH + 0.001) ? carryInfoOf(e) : null;
+      let carryDecH = cj ? +Math.min(leftH - cashH, cj.h || 0).toFixed(2) : 0;
+      const carryDecKind = cj ? ({ manual: '手动结转' }[cj.kind] || '') : '';
+      // 上月结转池的剩余：整月「全部结转」时这部分并入下月（compute 的 carryOut 已含它），
+      // 只是没有本月加班日承载，故在此按余额行标注
+      if (!isCur && !ci && !e.expired && leftH > 0.001 && mo.carryMode === 'all') carryDecH = +leftH.toFixed(2);
+      // 去向：换休核销 + 结转下月 + 折现
       const usedLines = [];
       if (usedH > 0.001) usedLines.push(e.used.map(u => `${m}月${u.l.d}日换休 ${hf(u.take)}h`).join('、'));
       if (carriedH > 0.001) usedLines.push(`结转下月 ${hf(carriedH)}h`);
+      if (carryDecH > 0.001) usedLines.push(`结转下月 ${hf(carryDecH)}h`);
+      if (cashH > 0.001) usedLines.push(`折现 ${hf(cashH)}h${ci.money ? ' ' + money(ci.money) : ''}`);
       const ur = usedLines.length ? `→ ${usedLines.join('、')}` : (e.expired ? '→ 自动转加班费' : '未核销');
-      // 状态标签：结转下月 ≠ 核销，需区分开
+      // 状态标签：结转下月 / 折现 ≠ 核销，需区分开
       let state;
       if (e.expired) {
         state = `<span class="llg-cash">超${Math.round(+DB.settings.leaveExpireDays || 0)}天(产生日) · ${hf(leftH)}h 已转加班费</span>`;
+      } else if (cashH > 0.001) {
+        const parts = [];
+        if (usedH > 0.001) parts.push(`已核销 ${hf(usedH)}h`);
+        if (carriedH > 0.001) parts.push(`结转下月 ${hf(carriedH)}h`);
+        parts.push(`已折现 ${hf(cashH)}h${cashKind ? `（${cashKind}）` : ''}`);
+        const restH = +(leftH - cashH).toFixed(2);
+        if (restH > 0.001) parts.push(`剩余 ${hf(restH)}h（仍可换休）`);
+        state = `<span class="llg-cashd">${parts.join(' · ')}</span>`;
+      } else if (carryDecH > 0.001) {
+        const parts = [];
+        if (usedH > 0.001) parts.push(`已核销 ${hf(usedH)}h`);
+        if (carriedH > 0.001) parts.push(`结转下月 ${hf(carriedH)}h`);
+        parts.push(`结转下月 ${hf(carryDecH)}h${carryDecKind ? `（${carryDecKind}）` : ''}`);
+        const restH = +(leftH - cashH - carryDecH).toFixed(2);
+        if (restH > 0.001) parts.push(`剩余 ${hf(restH)}h（仍可换休）`);
+        state = `<span style="color:#3b6bff">${parts.join(' · ')}</span>`;
       } else if (leftH > 0.001) {
         const parts = [];
         if (usedH > 0.001) parts.push(`已核销 ${hf(usedH)}h`);
@@ -1782,9 +1832,35 @@ function openMonthSettle(key) {
         <span class="dt">${e.earlier ? '更早结转' : `${e.m}月${e.d}日`}</span>
         <span class="tp">${e.earlier ? '结转' : typeName(e.t)}</span>
         <span class="hh">${hf(e.h)}h</span>
-        <span class="ur">${ur}</span>
+        <span class="ur" title="${esc(usedLines.join('、') || ur)}">${ur}</span>
         <span class="st">${state}</span>
       </div>`;
+    };
+    /* 逐日标记「折现」的天不进配对池（不可再换休），但「去向往返」仍需列出，
+       否则会误以为这笔工时凭空消失；按「类型 + 日期」并回本月池一起排序 */
+    const cashOnlyItems = () => {
+      const out = [], nn = daysIn(key);
+      for (let dd = 1; dd <= nn; dd++) {
+        const r = mo.days[dd]; if (!r || r.settle !== 'cash') continue;
+        const ch = hoursOf(key, dd); if (ch <= 0) continue;
+        const ci = (c.cashDays || {})[dd] || {};
+        const tp = dayType(key, dd);
+        out.push({ t: TYPE_ORD[tp], d: dd, html: `<div class="llg-pl">
+          <span class="dt">${m}月${dd}日</span>
+          <span class="tp">${typeName(dayType(key, dd))}</span>
+          <span class="hh">${hf(ch)}h</span>
+          <span class="ur" title="折现 ${hf(ch)}h${ci.money ? ' ' + money(ci.money) : ''}">→ 折现 ${hf(ch)}h${ci.money ? ' ' + money(ci.money) : ''}</span>
+          <span class="st"><span class="llg-cashd">已折现 ${hf(ch)}h（${({ manual: '手动折现', overflow: '超上限折现' }[ci.kind]) || '手动折现'}）</span></span>
+        </div>` });
+      }
+      return out;
+    };
+    /* 本月加班池整段：配对池行 + 仅逐日折现行，统一按类型/日期排序 */
+    const curPoolRows = () => {
+      const arr = d.curPool.map(e => ({ t: TYPE_ORD[e.t], d: e.d, html: poolRow(e, true) }));
+      cashOnlyItems().forEach(x => arr.push(x));
+      arr.sort((a, b) => a.t - b.t || a.d - b.d);
+      return arr.map(x => x.html).join('');
     };
     return `<div class="otc-cols">
       <div class="otc-col">
@@ -1846,11 +1922,11 @@ function openMonthSettle(key) {
       </div>
       <div class="otc-sec">
         <div class="otc-tit">加班池去向（反向核对）</div>
-        <div class="hint" style="margin-top:6px;line-height:1.7">状态图例：<span style="color:#1a9d50">绿＝已全部核销</span> · <span style="color:#3b6bff">蓝＝已结转下月（非核销，下月继续抵扣）</span> · <span class="muted">灰＝剩余可换休</span> · <span style="color:#c2410c">橙＝超期转加班费</span></div>
+        <div class="hint" style="margin-top:6px;line-height:1.7">状态图例：<span style="color:#1a9d50">绿＝已全部核销</span> · <span style="color:#3b6bff">蓝＝已结转下月（非核销，下月继续抵扣）</span> · <span class="muted">灰＝剩余可换休</span> · <span style="color:#7c3aed">紫＝已折现（落袋，不可再换休）</span> · <span style="color:#c2410c">橙＝超期转加班费</span></div>
         <div class="llg-pool-hd">上月结转池（${hf(c.carryInTotal)}h）</div>
-        ${d.carryPool.length ? d.carryPool.map(poolRow).join('') : '<div class="muted">无</div>'}
+        ${d.carryPool.length ? d.carryPool.map(e => poolRow(e, false)).join('') : '<div class="muted">无</div>'}
         <div class="llg-pool-hd">本月加班池（${hf(c.gainTotal)}h）</div>
-        ${d.curPool.length ? d.curPool.map(poolRow).join('') : '<div class="muted">无</div>'}
+        ${curPoolRows() || '<div class="muted">无</div>'}
       </div>
       </div>
     </div>`;
