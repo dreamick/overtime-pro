@@ -4451,10 +4451,8 @@ function exportLedgerText(key) {
   const autoCashPool = d.carryPool.concat(d.curPool).filter(e => e.expired);
   if (autoCashPool.length) {
     const expN = Math.round(+DB.settings.leaveExpireDays || 0);
-    autoCashPool.forEach(e => {
-      if (e.y === y && e.m === m)
-        L.push(`※ ${m}月${e.d}日 加班剩余 ${hf(e.left)}h（超${expN}天(产生日)已自动转加班费）`);
-    });
+    const expH0 = +autoCashPool.reduce((s2, e) => s2 + (e.left || 0), 0).toFixed(2);
+    L.push(`※ 超${expN}天(产生日)自动转加班费 ${hf(expH0)}h，逐笔明细见下方「折现」段`);
   }
   let unmatched = d.leaves.filter(l => l.short > 0.001);
   if (unmatched.length) unmatched.forEach(l => L.push(`⚠ ${m}月${l.d}日 换休缺 ${hf(l.short)}h 有效期内无可用来源`));
@@ -4498,7 +4496,8 @@ function exportLedgerText(key) {
   L.push('');
   // 段4：本月加班 → 折现（真正计入加班费的时长，以 compute 的 cashDays 为准）
   L.push(`${m}月加班 → 折现（计入加班费）`);
-  const KIND_CASH = { manual: '手动折现', decision: '按本月策略', overflow: '超上限折现', expired: '超期自动折现' };
+  const expN4 = Math.round(+DB.settings.leaveExpireDays || 0);
+  const KIND_CASH = { manual: '手动折现', decision: '按本月策略', overflow: '超上限折现', expired: `超${expN4}天自动转加班费` };
   const cashByDay = {};
   Object.keys(c.cashDays || {}).forEach(k0 => {
     const x = c.cashDays[k0], v = +(x.h || 0);
@@ -4512,13 +4511,27 @@ function exportLedgerText(key) {
     cashMoney = +(cashMoney + x.money).toFixed(2);
     L.push(`${m}月${d0}日（${tname(x.t)}）${hf(x.h)}h → 算加班费 ¥${fx(x.money)}（${KIND_CASH[x.kind] || '折现'}）`);
   });
-  // 无法归属到本月加班日的折现（上月结转余额 / 结转池到期）：时长与金额都取残差，保证与合计严格相等
-  const cashOtherH = +(c.cashTotal - cashTotal).toFixed(2);
-  if (cashOtherH > 0.001) {
-    const otherMoney = +(c.otPay - cashMoney).toFixed(2);
-    L.push(`（上月结转余额 / 结转池到期折现 ${hf(cashOtherH)}h → ¥${fx(otherMoney)}）`);
-    cashTotal = c.cashTotal; cashMoney = c.otPay;
+  // 上月结转池里超期自动转加班费的工时：本月没有对应加班日，compute 按类型汇总补入加班费，
+  // 旧版只在残差里并成一行，看不到是哪几笔。这里按「原产生日」逐笔展开，金额用当月生效费率（与 compute 同口径）。
+  const expCarryList = (d.carryPool || []).filter(e => e.expired && e.left > 0.001);
+  let expCarryH = 0, expCarryMoney = 0;
+  if (expCarryList.length) {
+    L.push(`—— 超${expN4}天(产生日)自动转加班费（上月结转余额，按原产生日）——`);
+    expCarryList.sort((a, b) => (a.y - b.y) || (a.m - b.m) || (a.d - b.d)).forEach(e => {
+      const v = +e.left.toFixed(2), money = +(v * (R[e.t] || 0)).toFixed(2);
+      expCarryH = +(expCarryH + v).toFixed(2);
+      expCarryMoney = +(expCarryMoney + money).toFixed(2);
+      L.push(`${e.y}年${e.m}月${e.d}日（${tname(e.t)}）${hf(v)}h → 算加班费 ¥${fx(money)}（超${expN4}天自动转加班费）`);
+    });
+    L.push(`小计：${hf(expCarryH)}h · ¥${fx(expCarryMoney)}`);
   }
+  // 剩余残差 = 上月结转余额折现（扣除已逐笔展开的超期部分），取残差保证与合计严格相等
+  const cashOtherH = +(c.cashTotal - cashTotal - expCarryH).toFixed(2);
+  if (cashOtherH > 0.001) {
+    const otherMoney = +(c.otPay - cashMoney - expCarryMoney).toFixed(2);
+    L.push(`（上月结转余额折现 ${hf(cashOtherH)}h → ¥${fx(otherMoney)}）`);
+  }
+  cashTotal = c.cashTotal; cashMoney = c.otPay;   // 汇总校验始终与 compute 合计对齐
   if (cashTotal > 0.001) L.push(`合计：${hf(cashTotal)}h · ¥${fx(cashMoney)}`);
   else L.push(`（${m}月无折现，加班费 ¥0.00）`);
   // 未折现的剩余：明确写成「保留」，避免被读成「还有一笔钱没结」
