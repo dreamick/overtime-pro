@@ -583,6 +583,14 @@ table.dt th.left, table.dt td.left{text-align:left}
 .carry-ctrl .carry-line{margin-top:10px;font-size:12.5px;color:var(--tx-2);line-height:1.6}
 .carry-ctrl .carry-line b{color:var(--tx);font-weight:700}
 .carry-ctrl .carry-line .cf{color:var(--brand)}
+/* 逐日标记（「调休状态」列按天选折现/结转下月）：优先于整月策略，必须在结转方式里明示，否则看起来像没同步 */
+.carry-mix{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px;padding:8px 10px;border:1px dashed #d7deea;border-radius:10px;background:#fbfcfe;font-size:12.5px;line-height:1.5}
+.carry-mix .mix-lead{color:var(--tx-2);font-weight:600}
+.carry-mix .mix-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
+.carry-mix .mix-chip.cash{background:#e6f7f6;color:#0b8b8a;border:1px solid #b6e5e3}
+.carry-mix .mix-chip.carry{background:#e9f8f0;color:#0f8a52;border:1px solid #bfe6d4}
+.carry-mix .mix-clear{margin-left:auto;border:1px solid var(--line);background:#fff;color:var(--tx-2);border-radius:8px;padding:3px 9px;font-size:12px;cursor:pointer;font-family:inherit}
+.carry-mix .mix-clear:hover{color:#b42318;border-color:#f3b6b1;background:#fff6f5}
 .hidden{display:none!important}
 .btn.ot-pay{background:linear-gradient(150deg,#ff9a3c,#ff7a45);color:#fff;border-color:transparent;font-weight:600;box-shadow:0 4px 12px rgba(255,122,69,.28)}
 .btn.ot-pay:hover{filter:brightness(1.04)}
@@ -1125,40 +1133,40 @@ async function syncCreate() {
     setSyncStatus('已新建档案，ID：' + data.id.slice(0, 8) + '…', 'ok');
   } catch (e) { setSyncStatus('新建失败：' + e.message, 'err'); }
 }
-/* v2 兼容：上传脱敏视图（事由置空）。v3 起改用端到端加密，此函数仅用于旧指纹迁移 */
-const REASON_FIELDS = ['reason', 'leaveReason', 'annualReason', 'outingReason'];
-function dbUploadView(db) {
-  const snap = JSON.parse(JSON.stringify(db || {}));
-  Object.keys(snap.months || {}).forEach(k => {
-    const mo = snap.months[k] || {};
-    Object.keys(mo.days || {}).forEach(dd => {
-      const r = mo.days[dd] || {};
-      REASON_FIELDS.forEach(f => { if (f in r) r[f] = ''; });
-    });
-  });
-  return snap;
-}
-/* 指纹按「实际会上传的内容」计算：事由不进云端，也不参与冲突判定 */
-function fpOf(db) { return dbFpOf(dbUploadView(db)); }
-/* 下载回填：云端不含事由，保留本机已有事由，避免下载后本地事由被清空 */
-function keepLocalReasons(incoming) {
-  Object.keys(incoming.months || {}).forEach(k => {
-    const tgt = incoming.months[k] || {}, src = (DB.months && DB.months[k]) || {};
-    Object.keys(tgt.days || {}).forEach(dd => {
-      const tr = tgt.days[dd] || {}, sr = (src.days || {})[dd] || {};
-      REASON_FIELDS.forEach(f => { if (!tr[f] && sr[f]) tr[f] = sr[f]; });
-    });
-  });
-  return incoming;
-}
+/* 事由已随档案端到端加密同步（v3 起），不再需要上传脱敏视图/下载回填，相关旧函数已移除；
+   历史同步基线由 dbFpOf(o, raw) 的新旧双口径兼容（见 fpSame）。 */
 // 数据指纹：判断「本地/云端」是否相对上次同步发生改变（仅比对用户数据，排除 alertRead 等易变字段）
-function dbFpOf(o) {
+// raw=true：保留以 _ 开头的临时字段（旧口径），仅用于兼容历史同步基线
+function dbFpOf(o, raw) {
   try {
     const sets = o.settings || {};
     const s = Object.assign({}, sets);
     delete s.alertRead; delete s._aug2026ManualFixed;
-    return hashStr(JSON.stringify({ m: o.months || {}, s, sc: o.schedule || {} }));
+    let m = o.months || {};
+    if (!raw && m && typeof m === 'object') {
+      // 排除月对象里以 _ 开头的临时字段（如 _prevCarry 一键/撤销快照）：
+      // 这类字段只是操作快照，不该让「撤销了一次一键」被误判成一次新改动
+      const clean = {};
+      Object.keys(m).forEach(k => {
+        const mo = m[k] || {}, c = {};
+        Object.keys(mo).forEach(key => { if (key.charAt(0) !== '_') c[key] = mo[key]; });
+        clean[k] = c;
+      });
+      m = clean;
+    }
+    return hashStr(JSON.stringify({ m, s, sc: o.schedule || {} }));
   } catch (e) { return ''; }
+}
+/* 与同步基线比对：新旧两种口径任一相符即算「未改动」，避免口径升级后误报冲突 */
+function fpSame(db, base) {
+  if (!base) return false;
+  if (dbFpOf(db) === base) return true;
+  try { return dbFpOf(db, true) === base; } catch (e) { return false; }
+}
+/* 是否已有实质数据（首次连接时判断两侧是否都有东西） */
+function dbHasData(o) {
+  const ms = (o && o.months) || {};
+  return Object.keys(ms).some(k => Object.keys((ms[k] || {}).days || {}).length > 0);
 }
 async function syncUpload() {
   if (SYNC.downloadOnly) { setSyncStatus('当前为「仅下载」模式，已禁止上传', 'err'); return; }
@@ -1183,29 +1191,57 @@ async function syncDownload(silent) {
     if (!txt) throw new Error('档案内容为空');
     const incoming = await decryptPayload(txt, SYNC.encPass);
     if (!incoming || !incoming.months) throw new Error('档案格式不正确');
-    // 冲突判定：本地有「上次同步后」的未同步改动，直接覆盖会丢数据 → 弹冲突选择
+    // ===== 三方判定：本机 / 云端 / 上次同步基线 =====
+    // 只有「本机也改了」「云端也改了」才是真冲突；单边改动直接跟随，不再一律弹框。
+    const base = SYNC.syncedFp || '';
     const localFp = dbFpOf(DB), cloudFp = dbFpOf(incoming);
-    const firstSync = !SYNC.syncedFp;
-    const localDirty = localFp !== (SYNC.syncedFp || '');
-    if (!firstSync && localDirty) {
-      const choice = await showSyncConflict(DB._lm, incoming._lm);
-      if (choice === 'cancel') { setSyncStatus('已取消下载，保留本机数据', 'ok'); return; }
-      if (choice === 'push') { await syncUpload(); setSyncStatus('已用本机数据同步到云端', 'ok'); render(); return; }
-      // choice === 'download' → 继续覆盖本机
-    } else if (!silent) {
-      if (!confirm('从云端下载会用云端数据覆盖本机当前数据，确定继续？')) return;
+    const localDirty = base ? !fpSame(DB, base) : false;      // 本机相对基线有未同步改动
+    const cloudChanged = base ? cloudFp !== base : false;     // 云端相对基线有新改动
+    // 首次绑定（还没有基线）：两侧都有实质数据且内容不同 → 无法判断谁新，交给用户
+    const firstBind = !base && dbHasData(DB) && dbHasData(incoming) && localFp !== cloudFp;
+
+    let choice = 'download';
+    if (firstBind) {
+      choice = await showSyncConflict(DB._lm, incoming._lm, 'first');
+    } else if (localDirty && !cloudChanged) {
+      // 本机领先、云端没动：这不算冲突 —— 能上传就直接推上去，避免用旧云端覆盖新本机
+      if (!SYNC.downloadOnly) {
+        await syncUpload();
+        if (SYNC.syncedFp === localFp) { setSyncStatus('云端无新改动，已把本机改动同步到云端', 'ok'); render(); return; }
+        setSyncStatus('本机有未同步改动，自动上传未成功：已保留本机数据、未做覆盖', 'err');
+        return;
+      }
+      choice = await showSyncConflict(DB._lm, incoming._lm, 'localAhead');   // 仅下载模式：只能由用户决定
+    } else if (localDirty && cloudChanged) {
+      choice = await showSyncConflict(DB._lm, incoming._lm, 'conflict');
+    }
+    if (choice === 'cancel') { setSyncStatus('已取消下载，保留本机数据', 'ok'); return; }
+    if (choice === 'push') {
+      await syncUpload();
+      setSyncStatus(SYNC.syncedFp === localFp ? '已用本机数据同步到云端' : '上传未成功：已保留本机数据，请稍后重试', SYNC.syncedFp === localFp ? 'ok' : 'err');
+      render();
+      return;
+    }
+
+    // 两侧都没动 → 已经一致，不覆盖本机（保留 alertRead 等本地 UI 状态，避免已读提醒重新冒出）
+    if (base && !localDirty && !cloudChanged) {
+      SYNC.syncedFp = cloudFp; saveSync();
+      setSyncStatus('已是最新 ' + new Date().toLocaleTimeString(), 'ok');
+      return;
     }
     DB = incoming; ensureSchedule(); ensureCurrentMonth();
     SYNC.syncedFp = cloudFp; saveSync();
     save(false);
-    setSyncStatus('已下载 ' + new Date().toLocaleTimeString(), 'ok');
+    setSyncStatus((cloudChanged || firstBind ? '已更新到云端最新 ' : '已下载 ') + new Date().toLocaleTimeString(), 'ok');
     render();
   } catch (e) { setSyncStatus('下载失败：' + e.message, 'err'); }
 }
-/* 云同步冲突选择弹窗：返回 'download' | 'push' | 'cancel'。z-index 高于锁屏，确保锁屏下也能看到 */
-function showSyncConflict(localLM, cloudLM) {
+/* 云同步冲突选择弹窗：返回 'download' | 'push' | 'cancel'。z-index 高于锁屏，确保锁屏下也能看到
+   kind: 'conflict' 两边都改过（默认）| 'first' 首次连接两侧都有数据 | 'localAhead' 仅下载模式下本机领先 */
+function showSyncConflict(localLM, cloudLM, kind) {
   return new Promise(resolve => {
     const canPush = !SYNC.downloadOnly;
+    const K = kind || 'conflict';
     // 时间展示：仅凭「数据最后编辑时间」标注新旧；任一侧缺失则不比较、不误导
     const fmt = ts => (typeof ts === 'number' && ts > 0)
       ? new Date(ts).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false })
@@ -1217,16 +1253,30 @@ function showSyncConflict(localLM, cloudLM) {
       const newer = cmp === side;
       return `<span style="display:inline-block;margin-top:5px;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:700;${newer ? 'background:#e7f7ef;color:#0f8a52' : 'background:#f2f3f5;color:var(--tx-3)'}">${newer ? '较新' : '较旧'}</span>`;
     };
+    const HEAD = {
+      conflict:   { t: '⚠️ 云同步冲突', p: '本机与云端都有新改动，请选择保留哪一侧：' },
+      first:      { t: '⚠️ 首次连接：两处都有数据', p: '本机与云端各有一份不同数据，还没建立同步基线，请先确认以哪一侧为准：' },
+      localAhead: { t: '⚠️ 本机有未同步改动', p: '云端没有新改动，但当前是「仅下载」模式、无法上传；继续下载会丢掉本机改动：' }
+    }[K] || { t: '⚠️ 云同步冲突', p: '请选择保留哪一侧：' };
     // 顶部结论行：有可比时间时直接说明哪边新
-    const verdict = cmp === 'unknown'
-      ? '<div class="hint" style="margin:0 0 8px">本机或云端缺少时间记录（旧版本数据），无法判断新旧，请按内容决定。</div>'
-      : (cmp === 'same'
-        ? '<div class="hint" style="margin:0 0 8px">两侧记录的编辑时间相同。</div>'
-        : `<div class="hint" style="margin:0 0 8px">按数据最后编辑时间，<b style="color:var(--tx)">${cmp === 'local' ? '本机数据较新' : '云端数据较新'}</b>。</div>`);
+    let verdict;
+    if (K === 'localAhead') {
+      verdict = `<div class="hint" style="margin:0 0 8px">云端自上次同步以来<b style="color:var(--tx)">没有别人的新改动</b>，只有本机这份更新。</div>`;
+    } else if (cmp === 'unknown') {
+      verdict = '<div class="hint" style="margin:0 0 8px">本机或云端缺少时间记录（旧版本数据），无法判断新旧，请按内容决定。</div>';
+    } else if (cmp === 'same') {
+      verdict = '<div class="hint" style="margin:0 0 8px">两侧记录的编辑时间相同，但内容不同（可能来自不同设备），请按内容决定。</div>';
+    } else {
+      verdict = `<div class="hint" style="margin:0 0 8px">按数据最后编辑时间，<b style="color:var(--tx)">${cmp === 'local' ? '本机数据较新' : '云端数据较新'}</b>。</div>`;
+    }
+    const footHint = K === 'localAhead'
+      ? (canPush ? '建议选「保留本机并上传」；不确定就选「取消」。'
+        : '当前为「仅下载」模式，无法上传。想保留本机改动，请先在设置里关闭「仅下载」再同步；「用云端覆盖本机」会丢弃本机改动。')
+      : '「云端覆盖本机」会丢弃本机未同步改动；「保留本机并上传」会用本机覆盖云端；不确定就选「取消」。';
     const el = document.createElement('div'); el.className = 'mask'; el.id = 'syncConflictMask';
     el.style.zIndex = '10001';
     el.innerHTML = `<div class="modal" onclick="event.stopPropagation()" style="width:min(480px,100%)">
-      <div class="modal-h"><div><h3>⚠️ 云同步冲突</h3><p>本机有尚未同步到云端的改动，而云端也已有数据。请选择如何处理：</p></div>
+      <div class="modal-h"><div><h3>${HEAD.t}</h3><p>${HEAD.p}</p></div>
         <span class="spacer"></span><button class="btn ghost sm" onclick="closeModal('syncConflictMask');__scResolve('cancel')">✕</button></div>
       <div class="modal-b" style="font-size:13px;color:var(--tx-2);line-height:1.7">
         ${verdict}
@@ -1242,7 +1292,7 @@ function showSyncConflict(localLM, cloudLM) {
             ${badge('cloud')}
           </div>
         </div>
-        <div class="hint" style="margin-top:6px">「云端覆盖本机」会丢弃本机未同步改动；「保留本机并上传」会用本机覆盖云端；不确定就选「取消」。</div>
+        <div class="hint" style="margin-top:6px">${footHint}</div>
       </div>
       <div class="modal-f"><span class="spacer"></span>
         <button class="btn" onclick="closeModal('syncConflictMask');__scResolve('cancel')">取消</button>
@@ -1621,6 +1671,17 @@ function fallbackCopy(t) {
   ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta);
   ta.select(); try { document.execCommand('copy'); } catch (e) {} ta.remove();
 }
+/* 逐日标记统计：按天选「折现 / 结转下月」的天数与工时（这类标记优先于整月策略） */
+function daySettleStat(key) {
+  const mo = M(key); let cashN = 0, cashH = 0, carryN = 0, carryH = 0;
+  Object.keys(mo.days || {}).forEach(dd => {
+    const r = mo.days[dd] || {}; if (!r.settle) return;
+    const h = hoursOf(key, +dd); if (h <= 0) return;
+    if (r.settle === 'cash') { cashN++; cashH += h; }
+    else if (r.settle === 'carry') { carryN++; carryH += h; }
+  });
+  return { cashN, cashH: +cashH.toFixed(2), carryN, carryH: +carryH.toFixed(2), any: (cashN + carryN) > 0, total: cashN + carryN };
+}
 /* 明细「加班费」橙色按钮 / KPI「加班费」「结转下月」→ 弹出：加班费明细 + 结转下月设置（实时更新） */
 function openMonthSettle(key) {
   const el = document.createElement('div'); el.className = 'mask'; el.id = 'monthSettleMask';
@@ -1668,6 +1729,7 @@ function openMonthSettle(key) {
       </div>`;
     const mode = mo.carryMode || 'workOnly';
     const cm = mo.carryOutManual || {};
+    const dayMarks = daySettleStat(key);   // 逐日标记（优先于整月策略），需在面板里显式呈现
     const [y, m] = key.split('-').map(Number);
     const d = leaveLedger(key);
     const otRows = buildOvertimePayRows(c, key, d);
@@ -1745,8 +1807,14 @@ function openMonthSettle(key) {
         <div class="carry-line" style="margin:0">加班费 <b>${money(c.otPay)}</b> + 餐补 <b>${money(c.mealPay)}</b> = <b>${money(c.total)}</b> · 结转下月 <b class="cf">${hf(c.carryOutPhysTotal)} h</b>（不计入本月应发）</div>
       </div>
       <div class="otc-sec">
-        <div class="otc-tit">本月结转方式</div>
+        <div class="otc-tit">本月结转方式${dayMarks.any ? '<span style="font-weight:500;color:var(--tx-3);font-size:12px">（整月策略）</span>' : ''}</div>
         <div class="carry-ctrl">
+          ${dayMarks.any ? `<div class="carry-mix">
+            <span class="mix-lead">已按天单独标记（优先于下面的整月策略）：</span>
+            ${dayMarks.cashN ? `<span class="mix-chip cash">折现 ${dayMarks.cashN} 天 · ${hf(dayMarks.cashH)}h</span>` : ''}
+            ${dayMarks.carryN ? `<span class="mix-chip carry">结转下月 ${dayMarks.carryN} 天 · ${hf(dayMarks.carryH)}h</span>` : ''}
+            <button type="button" class="mix-clear" data-clear-day="1" title="清除本月所有按天设定的「折现 / 结转下月」，改为按整月策略处理">清除逐日标记</button>
+          </div>` : ''}
           <div class="seg seg-3" id="carrySeg2">
             <button data-v="workOnly" class="${mode==='workOnly'?'on':''}">待调休</button>
             <button data-v="all" class="${mode==='all'?'on':''}">全部结转</button>
@@ -1760,7 +1828,7 @@ function openMonthSettle(key) {
               <div class="mrow"><label>节假日上限(h)</label><input id="carryManualInp2_holi" type="number" min="0" step="0.5" value="${hf(cm.holi||0)}"><div class="hint">可结转工时</div></div>
             </div>
           </div>
-          <div class="carry-line">切换后「下月继承预览」实时联动；只把超有效期自动折现部分计入加班费，其余按上限结转下月。</div>
+          <div class="carry-line">切换后「下月继承预览」实时联动；只把超有效期自动折现部分计入加班费，其余按上限结转下月。${dayMarks.any ? '整月策略只作用于<b>未单独标记</b>的天。' : ''}</div>
         </div>
       </div>
       ${nxPreviewHTML}
@@ -1808,6 +1876,22 @@ function openMonthSettle(key) {
         });
         inp.addEventListener('change', () => { save(); render(); paint(); });
       }
+    });
+    // 清除逐日标记：只删「按天选折现/结转」的标记，恢复按整月策略（工时不丢）
+    const clr = body.querySelector('[data-clear-day]');
+    if (clr) clr.addEventListener('click', () => {
+      const st = daySettleStat(key);
+      if (!st.any) { toast('本月没有逐日标记'); return; }
+      confirmDialog({
+        title: '清除逐日标记', okText: '清除',
+        msg: `将清除「${key.replace('-', ' 年 ')} 月」${st.total} 天的按天标记（折现 ${st.cashN} 天 ${hf(st.cashH)}h / 结转 ${st.carryN} 天 ${hf(st.carryH)}h），改为按整月策略处理。工时不会丢，只是不再单独指定去向。确认继续？`,
+        onOk: () => {
+          const mo = M(key);
+          Object.keys(mo.days || {}).forEach(dd => { if (mo.days[dd]) delete mo.days[dd].settle; });
+          save(); partialCarryRefresh(); paint();
+          toast('已清除逐日标记，改按整月策略处理');
+        }
+      });
     });
   }
   const _fit = () => {
@@ -3164,7 +3248,9 @@ function showSettleMenu(el, d) {
     if (b.classList.contains('sm-cancel')) { close(); return; }
     const v = b.dataset.v;
     if (v) r.settle = v; else delete r.settle;
-    save(); close(); renderKPI(); renderBody(); renderAlerts();
+    // 用 partialCarryRefresh 统一刷新：KPI / 明细 / 预警 + 右侧「加班费结算」卡的折现列与合计
+    // （此前只调 renderKPI/renderBody/renderAlerts，卡内静态数字不会更新，看起来像「折现没同步」）
+    save(); close(); partialCarryRefresh();
     toast(v === 'cash' ? '已折现，立即计入本月加班费' : (v === 'carry' ? '已结转到下月 · 下月将继承 ' + hf(compute(nextKey(cur)).carryInTotal) + 'h' : '已恢复按当月结转规则'));
   });
   document.addEventListener('click', outside, true);
@@ -3542,7 +3628,7 @@ function applyOneClick(key, target, title, okText, msg, okToast) {
       delete mo.carryOutManual;
       // 只设整月策略，保留逐日手工标记（r.settle）：compute() 中 settle 优先于整月策略，
       // 已手工标记「结转 / 折现」的天按原标记计算，不会被本次一键覆盖。
-      save(); renderKPI(); renderBody(); renderAlerts();
+      save(); partialCarryRefresh();   // 同步更新 KPI/明细/右侧结算卡的折现列与合计
       toast(okToast(compute(key)));
     }
   });
@@ -3568,7 +3654,7 @@ function oneClickCancel(key, target, title, okText) {
       delete mo._prevCarry;
       // 旧版一键曾清除逐日标记：按快照还原（新版不再清除，此处通常为无操作）
       if (prev.settles) Object.keys(prev.settles).forEach(dd => { const r = mo.days[dd]; if (r) r.settle = prev.settles[dd]; });
-      save(); renderKPI(); renderBody(); renderAlerts();
+      save(); partialCarryRefresh();   // 同步更新 KPI/明细/右侧结算卡的折现列与合计
       const c = compute(key);
       toast('已撤销，恢复为「' + prevLbl + '」：结转 ' + hf(c.carryOutTotal) + ' h / 折现 ' + hf(c.cashTotal) + ' h');
     }
@@ -4551,14 +4637,9 @@ async function refreshApp() {
 /* ============================ 启动 ============================ */
 function boot() {
   load();
-  // 指纹口径升级到 v3（恢复原文指纹，配合端到端加密）：无未同步改动则平滑迁移，有改动则下次同步弹一次冲突
-  try {
-    if (SYNC.fpVer !== 3) {
-      // v2 曾按「脱敏视图」算指纹，v3 恢复为原文指纹：能对上则平滑迁移，否则保留旧值由下次同步弹一次冲突
-      try { if (SYNC.syncedFp && SYNC.syncedFp === fpOf(DB)) SYNC.syncedFp = dbFpOf(DB); } catch (e) {}
-      SYNC.fpVer = 3; saveSync();
-    }
-  } catch (e) {}
+  // 指纹口径 v4：排除 _prevCarry 等以 _ 开头的临时快照。基线不重置——fpSame() 会同时按新旧两种口径比对，
+  // 升级后既不会误报冲突，也不会漏掉真实的本机改动。
+  try { if (SYNC.fpVer !== 4) { SYNC.fpVer = 4; saveSync(); } } catch (e) {}
   maybeLock();
   bindMonthPicker();
   $('#mprev').onclick = () => { const ks = monthKeys(), i = ks.indexOf(cur); if (i > 0) { cur = ks[i - 1]; render(); } };
