@@ -1081,20 +1081,51 @@ async function gistReq(url, method, body, token) {
   if (!res.ok) { const t = await res.text().catch(() => ''); throw new Error(res.status + ' ' + t.slice(0, 160)); }
   return res.json();
 }
+/* ===== 端到端加密（可选）：云端只存密文，事由等全部内容照常跨设备同步 ===== */
+const ENC_FMT = 'aes-gcm-v1';
+function buf2b64(buf) { const b = new Uint8Array(buf); let s = ''; for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s); }
+function b642buf(str) { const bin = atob(str); const b = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); return b; }
+async function deriveSyncKey(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 150000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encryptPayload(db, pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveSyncKey(pass, salt);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(db)));
+  return JSON.stringify({ _enc: ENC_FMT, kdf: 'PBKDF2-SHA256', iter: 150000, salt: buf2b64(salt), iv: buf2b64(iv), data: buf2b64(ct) });
+}
+async function decryptPayload(text, pass) {
+  const o = JSON.parse(text);
+  if (!o || o._enc !== ENC_FMT) return o;   // 旧版明文档案，向后兼容
+  if (!pass) throw new Error('云端档案已加密，请先填写「同步加密密码」再下载');
+  try {
+    const key = await deriveSyncKey(pass, b642buf(o.salt));
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b642buf(o.iv) }, key, b642buf(o.data));
+    return JSON.parse(new TextDecoder().decode(pt));
+  } catch (e) { throw new Error('解密失败：同步密码不正确，或档案已损坏'); }
+}
+async function packForCloud(db) {
+  if (!SYNC.encPass) return JSON.stringify(db);            // 未设密码：明文（兼容旧行为）
+  if (!(window.crypto && crypto.subtle)) throw new Error('当前环境不支持加密，请用 https 或 localhost 打开');
+  return await encryptPayload(db, SYNC.encPass);
+}
 async function syncCreate() {
   if (!SYNC.token) { setSyncStatus('请先填写 GitHub Token', 'err'); return; }
   try {
     setSyncStatus('正在新建云端档案…');
+    const payload = await packForCloud(DB);
     const data = await gistReq('https://api.github.com/gists', 'POST', {
       description: '加班统计云端档案', public: false,
-      files: { [GIST_FILE]: { content: JSON.stringify(dbUploadView(DB)) } }
+      files: { [GIST_FILE]: { content: payload } }
     }, SYNC.token);
     SYNC.gist = data.id; saveSync();
     render();
     setSyncStatus('已新建档案，ID：' + data.id.slice(0, 8) + '…', 'ok');
   } catch (e) { setSyncStatus('新建失败：' + e.message, 'err'); }
 }
-/* 上传脱敏：云端档案不写入事由（本地原文照常保留），避免 Gist 中留存个人隐私 */
+/* v2 兼容：上传脱敏视图（事由置空）。v3 起改用端到端加密，此函数仅用于旧指纹迁移 */
 const REASON_FIELDS = ['reason', 'leaveReason', 'annualReason', 'outingReason'];
 function dbUploadView(db) {
   const snap = JSON.parse(JSON.stringify(db || {}));
@@ -1134,10 +1165,11 @@ async function syncUpload() {
   if (!SYNC.token || !SYNC.gist) return;
   try {
     setSyncStatus('上传中…');
+    const payload = await packForCloud(DB);
     await gistReq('https://api.github.com/gists/' + SYNC.gist, 'PATCH', {
-      files: { [GIST_FILE]: { content: JSON.stringify(dbUploadView(DB)) } }
+      files: { [GIST_FILE]: { content: payload } }
     }, SYNC.token);
-    SYNC.syncedFp = fpOf(DB); saveSync();   // 上传成功即视本机=云端，消除冲突标记
+    SYNC.syncedFp = dbFpOf(DB); saveSync();   // 上传成功即视本机=云端，消除冲突标记
     setSyncStatus('已上传 ' + new Date().toLocaleTimeString(), 'ok');
   } catch (e) { setSyncStatus('上传失败：' + e.message, 'err'); }
 }
@@ -1149,10 +1181,10 @@ async function syncDownload(silent) {
     const data = await gistReq('https://api.github.com/gists/' + SYNC.gist, 'GET', null, SYNC.token);
     const txt = data.files[GIST_FILE] && data.files[GIST_FILE].content;
     if (!txt) throw new Error('档案内容为空');
-    const incoming = JSON.parse(txt);
-    if (!incoming.months) throw new Error('档案格式不正确');
+    const incoming = await decryptPayload(txt, SYNC.encPass);
+    if (!incoming || !incoming.months) throw new Error('档案格式不正确');
     // 冲突判定：本地有「上次同步后」的未同步改动，直接覆盖会丢数据 → 弹冲突选择
-    const localFp = fpOf(DB), cloudFp = fpOf(incoming);
+    const localFp = dbFpOf(DB), cloudFp = dbFpOf(incoming);
     const firstSync = !SYNC.syncedFp;
     const localDirty = localFp !== (SYNC.syncedFp || '');
     if (!firstSync && localDirty) {
@@ -1163,7 +1195,7 @@ async function syncDownload(silent) {
     } else if (!silent) {
       if (!confirm('从云端下载会用云端数据覆盖本机当前数据，确定继续？')) return;
     }
-    DB = keepLocalReasons(incoming); ensureSchedule(); ensureCurrentMonth();
+    DB = incoming; ensureSchedule(); ensureCurrentMonth();
     SYNC.syncedFp = cloudFp; saveSync();
     save(false);
     setSyncStatus('已下载 ' + new Date().toLocaleTimeString(), 'ok');
@@ -1224,8 +1256,9 @@ function showSyncConflict(localLM, cloudLM) {
 }
 function schedulePush() { clearTimeout(_pushTimer); _pushTimer = setTimeout(syncUpload, 1200); }
 function readSyncInputs() {
-  const tok = $('#syncToken'), gist = $('#syncGist'), auto = $('#syncAuto'), down = $('#syncDownOnly');
+  const tok = $('#syncToken'), gist = $('#syncGist'), auto = $('#syncAuto'), down = $('#syncDownOnly'), enc = $('#syncEncPass');
   if (tok) SYNC.token = tok.value.trim();
+  if (enc) SYNC.encPass = enc.value;
   if (gist) SYNC.gist = gist.value.trim();
   if (auto) SYNC.auto = auto.checked;
   if (down) SYNC.downloadOnly = down.checked;
@@ -1237,9 +1270,10 @@ function applySyncMode() {
   if (bu) { bu.disabled = only; bu.title = only ? '仅下载模式：已禁止上传，以保护线上数据' : ''; }
 }
 function bindSync() {
-  const tok = $('#syncToken'), gist = $('#syncGist'), auto = $('#syncAuto'), down = $('#syncDownOnly');
+  const tok = $('#syncToken'), gist = $('#syncGist'), auto = $('#syncAuto'), down = $('#syncDownOnly'), enc = $('#syncEncPass');
   const upd = () => { readSyncInputs(); setSyncStatus(''); };
   if (tok) { tok.oninput = upd; tok.onchange = upd; }
+  if (enc) { enc.oninput = upd; enc.onchange = upd; }
   if (gist) { gist.oninput = upd; gist.onchange = upd; }
   if (auto) auto.onchange = () => { readSyncInputs(); };
   if (down) down.onchange = () => { readSyncInputs(); applySyncMode(); };
@@ -3811,10 +3845,11 @@ function viewSet() {
       </div>
     </div>
     <div class="card">
-      <div class="card-h"><h3>云端同步</h3><span class="sub">跨设备实时同步（基于 GitHub Gist，免费）</span></div>
+      <div class="card-h"><h3>云端同步</h3><span class="sub">跨设备实时同步（GitHub Gist · 支持端到端加密）</span></div>
       <div style="padding:16px 18px 18px;display:grid;gap:12px">
         <div class="fld"><label>GitHub Token</label><input id="syncToken" type="password" placeholder="ghp_xxx（仅本地保存，不会被导出）" value="${esc(SYNC.token || '')}"><div class="hint">GitHub → 右上角头像 → Settings → Developer settings → Personal access tokens → 勾选 <b>gist</b> 权限生成</div></div>
         <div class="fld"><label>档案 ID</label><input id="syncGist" type="text" placeholder="留空则点击下方新建" value="${esc(SYNC.gist || '')}"></div>
+        <div class="fld"><label>同步加密密码（推荐）</label><input id="syncEncPass" type="password" placeholder="留空 = 明文同步" value="${esc(SYNC.encPass || '')}" autocomplete="new-password"><div class="hint">填写后云端档案以 <b>AES-256</b> 加密存储：事由等内容照常跨设备同步，但即使档案链接泄露也读不出内容。各设备需填写<b>相同</b>密码；密码只保存在本机，不会上传。</div></div>
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--tx-2)"><input type="checkbox" id="syncAuto" ${SYNC.auto ? 'checked' : ''}> 自动同步（每次保存后自动上传到云端）</label>
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--tx-2)"><input type="checkbox" id="syncDownOnly" ${SYNC.downloadOnly ? 'checked' : ''}> 仅下载（只读同步：自动拉取云端数据，禁止回传，保护线上数据）</label>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -4516,11 +4551,12 @@ async function refreshApp() {
 /* ============================ 启动 ============================ */
 function boot() {
   load();
-  // 指纹口径升级到 v2（事由不参与）：无未同步改动则平滑迁移；有改动则保留旧值，下次同步弹一次冲突由用户确认
+  // 指纹口径升级到 v3（恢复原文指纹，配合端到端加密）：无未同步改动则平滑迁移，有改动则下次同步弹一次冲突
   try {
-    if (SYNC.fpVer !== 2) {
-      if (SYNC.syncedFp && dbFpOf(DB) === SYNC.syncedFp) SYNC.syncedFp = fpOf(DB);
-      SYNC.fpVer = 2; saveSync();
+    if (SYNC.fpVer !== 3) {
+      // v2 曾按「脱敏视图」算指纹，v3 恢复为原文指纹：能对上则平滑迁移，否则保留旧值由下次同步弹一次冲突
+      try { if (SYNC.syncedFp && SYNC.syncedFp === fpOf(DB)) SYNC.syncedFp = dbFpOf(DB); } catch (e) {}
+      SYNC.fpVer = 3; saveSync();
     }
   } catch (e) {}
   maybeLock();
