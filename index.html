@@ -101,11 +101,11 @@
 .lsel-pop .lopt-outing:hover{background:#f4ead9}
 .lsel-pop .lopt-outing.on{background:#a9744f;color:#fff}
 .cellin.lr-ot{color:inherit}
-/* 换休·年假·外出·就医 列头配色：换休绿 / 年假紫 / 外出咖啡 / 就医青 */
+/* 换休·年假·就医·外出 列头配色：换休绿 / 年假紫 / 就医青 / 外出咖啡 */
 .lsel-pop .lopt-col:nth-child(1) .lopt-hd{color:#12b76a}
 .lsel-pop .lopt-col:nth-child(2) .lopt-hd{color:#7c3aed}
-.lsel-pop .lopt-col:nth-child(3) .lopt-hd{color:#a9744f}
-.lsel-pop .lopt-col:nth-child(4) .lopt-hd{color:#0891b2}
+.lsel-pop .lopt-col:nth-child(3) .lopt-hd{color:#0891b2}
+.lsel-pop .lopt-col:nth-child(4) .lopt-hd{color:#a9744f}
 .lsel-pop .lopt-leaveH{color:#12b76a;font-weight:600}
 .lsel-pop .lopt-leaveH:hover{background:#e8f7f0}
 .lsel-pop .lopt-leaveH.on{background:#12b76a;color:#fff}
@@ -2582,17 +2582,17 @@ function restCirclesHTML(leaveH, annual, outing, medical) {
   const p = [];
   if (+leaveH > 0) p.push(`<span class="rest-circle rc-lv" title="换休 ${hf(+leaveH)}h">${hf(+leaveH)}</span>`);
   if (+annual > 0) p.push(`<span class="rest-circle rc-an" title="年假 ${hf(+annual)}天">${hf(+annual)}</span>`);
-  if (+outing > 0) p.push(`<span class="rest-circle rc-ot" title="外出">外</span>`);
   if (+medical > 0) p.push(`<span class="rest-circle rc-md" title="就医 ${hf(+medical)}h">${hf(+medical)}</span>`);
+  if (+outing > 0) p.push(`<span class="rest-circle rc-ot" title="外出">外</span>`);
   return p.length ? p.join('') : '<span class="rest-empty">—</span>';
 }
 function restPicker(leaveH, annual, outing, medical, enabled) {
   if (!enabled) {
-    const v = (+annual > 0) ? (hf(+annual) + ' 天') : ((+outing > 0) ? '外出' : ((+medical > 0) ? ('就医 ' + hf(+medical) + 'h') : ((+leaveH > 0) ? (hf(+leaveH) + 'h') : '')));
-    return `<span class="lsel-disabled" title="双休日 / 节假日无需填写换休·年假·外出·就医">${v || '—'}</span>`;
+    const v = (+annual > 0) ? (hf(+annual) + ' 天') : ((+medical > 0) ? ('就医 ' + hf(+medical) + 'h') : ((+outing > 0) ? '外出' : ((+leaveH > 0) ? (hf(+leaveH) + 'h') : '')));
+    return `<span class="lsel-disabled" title="双休日 / 节假日无需填写换休·年假·就医·外出">${v || '—'}</span>`;
   }
   return `<span class="lsel">
-    <span class="lsel-circles" tabindex="0" title="点击设置换休·年假·外出·就医（可多选）">${restCirclesHTML(leaveH, annual, outing, medical)}</span>
+    <span class="lsel-circles" tabindex="0" title="点击设置换休·年假·就医·外出（可多选）">${restCirclesHTML(leaveH, annual, outing, medical)}</span>
     <div class="lsel-pop" hidden></div>
   </span>`;
 }
@@ -2692,7 +2692,7 @@ function bindRestPickers() {
       const mid = opts.filter(o => o.field === 'annual').map(buildItem).join('');
       const right = opts.filter(o => o.field === 'outing').map(buildItem).join('');
       const med = opts.filter(o => o.field === 'medical').map(buildItem).join('');
-      pop.innerHTML = `<div class="lopt-col"><div class="lopt-hd">换休</div>${left}</div><div class="lopt-col"><div class="lopt-hd">年假</div>${mid}</div><div class="lopt-col"><div class="lopt-hd">外出</div>${right}</div><div class="lopt-col"><div class="lopt-hd">就医</div>${med}</div><div class="lopt-foot"><span class="lopt-tip">点选即存 · 再点取消</span><button type="button" class="lopt-clear">清除全部</button></div>`;
+      pop.innerHTML = `<div class="lopt-col"><div class="lopt-hd">换休</div>${left}</div><div class="lopt-col"><div class="lopt-hd">年假</div>${mid}</div><div class="lopt-col"><div class="lopt-hd">就医</div>${med}</div><div class="lopt-col"><div class="lopt-hd">外出</div>${right}</div><div class="lopt-foot"><span class="lopt-tip">点选即存 · 再点取消</span><button type="button" class="lopt-clear">清除全部</button></div>`;
     };
     const outside = e => { if (!span.contains(e.target)) hide(); };
     const onKey = e => { if (e.key === 'Escape') hide(); };
@@ -2752,7 +2752,7 @@ function bindRestPickers() {
     pop.addEventListener('click', e => {
       const clr = e.target.closest('.lopt-clear');
       if (clr) {
-        confirmDialog({ title: '清除换休·年假·外出·就医', msg: '确定清除本日换休·年假·外出·就医吗？', okText: '清除', danger: true, onOk: () => { clearRest(); hide(); } });
+        confirmDialog({ title: '清除换休·年假·就医·外出', msg: '确定清除本日换休·年假·就医·外出吗？', okText: '清除', danger: true, onOk: () => { clearRest(); hide(); } });
         return;
       }
       const it = e.target.closest('.lopt'); if (!it) return;
@@ -3401,8 +3401,8 @@ function viewCal() {
     if (h > 0) bits.push(`<span class="pill jb">加 ${hf(h)}h</span>`);
     if (+r.leaveH) bits.push(`<span class="pill lv">休 ${hf(+r.leaveH)}h</span>`);
     if (+r.annual) bits.push(`<span class="pill an">年假 ${hf(+r.annual)}</span>`);
-    if (+r.outing) bits.push(`<span class="pill ot">外出</span>`);
     if (+r.medical) bits.push(`<span class="pill md">就医 ${hf(+r.medical)}</span>`);
+    if (+r.outing) bits.push(`<span class="pill ot">外出</span>`);
     // 调休到期前角标：距到期 ≤ 7 天且仍可调休的加班日，红色高亮 + 角标
     const ne = nearExpireForDay(cur, d);
     const neCls = (ne && ne.days <= 7) ? ' near-expire' : '';
@@ -3690,7 +3690,7 @@ function viewList() {
   return `<div class="card">
     ${head}
     <div class="dt-wrap"><table class="dt">
-      <thead><tr><th class="center" style="min-width:104px">日期</th><th class="center" style="min-width:66px">开始</th><th class="center" style="min-width:66px">结束</th><th class="center gap-r" style="min-width:70px"><span style="color:#3b6bff">加班</span></th><th class="center" style="min-width:150px">事由</th><th class="center leave-col gap-r" style="min-width:150px"><span style="color:#12b76a">换休</span>·<span style="color:#7c3aed">年假</span>·<span style="color:#a9744f">外出</span>·<span style="color:#0891b2">就医</span></th><th class="center" style="min-width:80px">事由</th><th class="center" style="min-width:66px">餐补</th><th class="center" style="min-width:88px">调休状态</th></tr></thead>
+      <thead><tr><th class="center" style="min-width:104px">日期</th><th class="center" style="min-width:66px">开始</th><th class="center" style="min-width:66px">结束</th><th class="center gap-r" style="min-width:70px"><span style="color:#3b6bff">加班</span></th><th class="center" style="min-width:150px">事由</th><th class="center leave-col gap-r" style="min-width:150px"><span style="color:#12b76a">换休</span>·<span style="color:#7c3aed">年假</span>·<span style="color:#0891b2">就医</span>·<span style="color:#a9744f">外出</span></th><th class="center" style="min-width:80px">事由</th><th class="center" style="min-width:66px">餐补</th><th class="center" style="min-width:88px">调休状态</th></tr></thead>
       <tbody id="dtb">${rows}</tbody>
     </table></div>
   </div>`;
@@ -4210,11 +4210,11 @@ function openDay(d) {
       </div>
       <div class="frow">
         <div class="fld"><label>年假（天）</label><input id="f_annual" type="number" step="1" min="0" max="1" value="${r.annual || ''}" placeholder="0"></div>
-        <div class="fld"><label>外出</label><label class="chk-inline"><input type="checkbox" id="f_outing" ${r.outing ? 'checked' : ''}> 记外出（仅请假记录）</label></div>
+        <div class="fld"><label>就医（小时）</label><input id="f_medical" type="number" step="1" min="0" max="4" value="${r.medical || ''}" placeholder="0"><div class="hint">单日最多 4h</div></div>
       </div>
       <div class="frow">
-        <div class="fld"><label>就医（小时）</label><input id="f_medical" type="number" step="1" min="0" max="4" value="${r.medical || ''}" placeholder="0"><div class="hint">单日最多 4h</div></div>
-        <div class="fld"><label>说明</label><div class="readonly-note">换休 / 年假 / 外出 / 就医 可多选（外出/就医仅请假记录，不影响加班费）</div></div>
+        <div class="fld"><label>外出</label><label class="chk-inline"><input type="checkbox" id="f_outing" ${r.outing ? 'checked' : ''}> 记外出（仅请假记录）</label></div>
+        <div class="fld"><label>说明</label><div class="readonly-note">换休 / 年假 / 就医 / 外出 可多选（就医/外出仅请假记录，不影响加班费）</div></div>
       </div>
       <div class="frow">
         ${t === 'work'
@@ -4366,13 +4366,13 @@ function dl(name, text, mime) {
 function exportJSON() { dl(`加班统计备份_${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(DB, null, 1), 'application/json'); toast('已导出备份'); }
 function exportCSV() {
   const n = daysIn(cur), mo = M(cur), L = [];
-  L.push(['日期', '星期', '类型', '开始', '结束', '时长', '加班事由', '换休', '事由', '年假', '外出', '就医', '餐补', 'OA'].join(','));
+  L.push(['日期', '星期', '类型', '开始', '结束', '时长', '加班事由', '换休', '事由', '年假', '就医', '外出', '餐补', 'OA'].join(','));
   const [y, m] = cur.split('-').map(Number);
   for (let d = 1; d <= n; d++) {
     const r = mo.days[d] || {}, t = TYPES.find(x => x.k === dayType(cur, d)).name;
     L.push([`${m}月${d}日`, '周' + WD[new Date(y, m - 1, d).getDay()], t, r.start || '', r.end || '',
       hoursOf(cur, d) || '', (r.reason || '').replace(/,/g, '，'), r.leaveH || '', (r.leaveReason || '').replace(/,/g, '，'),
-      r.annual || '', r.outing || '', r.medical || '', r.meal || '', r.oa ? '已提交' : ''].join(','));
+      r.annual || '', r.medical || '', r.outing || '', r.meal || '', r.oa ? '已提交' : ''].join(','));
   }
   const c = compute(cur);
   L.push('');
@@ -4409,10 +4409,10 @@ function buildAbnormalNote(key) {
     const date = `${y}-${pad2(m)}-${pad2(d)}`;
     if (+r.leaveH > 0) rows.push(`${date} 换休 ${hf(+r.leaveH)}h 事由：${r.leaveReason || '—'}`);
     if (+r.annual > 0) rows.push(`${date} 年假 ${r.annual} 天 事由：${r.leaveReason || '—'}`);
-    if (+r.outing > 0) rows.push(`${date} 外出 事由：${r.leaveReason || '—'}`);
     if (+r.medical > 0) rows.push(`${date} 就医 ${hf(+r.medical)}h 事由：${r.leaveReason || '—'}`);
+    if (+r.outing > 0) rows.push(`${date} 外出 事由：${r.leaveReason || '—'}`);
   });
-  if (!rows.length) rows.push('本月无未正常打卡记录（换休 / 年假 / 外出 / 就医）');
+  if (!rows.length) rows.push('本月无未正常打卡记录（换休 / 年假 / 就医 / 外出）');
   return rows;
 }
 
